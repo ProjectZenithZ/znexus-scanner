@@ -4,10 +4,17 @@ on:
   repository_dispatch:
     types: [scan-artifact]
 
+# Zero GITHUB_TOKEN permissions everywhere in this workflow
+permissions: {}
+
 jobs:
+  # Job 1: Untrusted artifact VM — ZERO secrets in environment or memory
   scan:
-    name: ClamAV + Static Security Scan
+    name: ClamAV + Static Security Scan (Zero-Secret VM)
     runs-on: ubuntu-latest
+    outputs:
+      clean: ${{ steps.verdict.outputs.clean }}
+      summary: ${{ steps.verdict.outputs.summary }}
     steps:
       - name: Install ClamAV
         run: |
@@ -29,7 +36,19 @@ jobs:
             echo "summary=SHA-256 mismatch (expected $EXPECTED_SHA, got $ACTUAL_SHA)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          tar -xzf /tmp/scan/artifact.tar.gz -C /tmp/scan/unpacked
+          # Block path traversal or absolute paths in tarball before unpacking
+          if tar -tzf /tmp/scan/artifact.tar.gz | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)'; then
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+            echo "summary=Blocked path traversal entry in tarball" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tar --no-same-owner --no-same-permissions -xzf /tmp/scan/artifact.tar.gz -C /tmp/scan/unpacked
+          # Block symlinks inside unpacked package
+          if [ -n "$(find /tmp/scan/unpacked -type l -print -quit)" ]; then
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+            echo "summary=Blocked symlink inside package tarball" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "clean=true" >> "$GITHUB_OUTPUT"
 
       - name: Run ClamAV & Static Heuristic Checks
@@ -61,27 +80,41 @@ jobs:
           echo "clean=true" >> "$GITHUB_OUTPUT"
           echo "summary=ClamAV + static heuristics clean" >> "$GITHUB_OUTPUT"
 
-      - name: Report Scan Result to ZNexus
+      - name: Finalize Verdict
+        id: verdict
         if: always()
         env:
-          SCANNER_SECRET: ${{ secrets.NEXUS_SCANNER_SECRET }}
-          ARTIFACT_ID: ${{ github.event.client_payload.artifact_id }}
           DL_CLEAN: ${{ steps.download.outputs.clean }}
           DL_SUMMARY: ${{ steps.download.outputs.summary }}
           SCAN_CLEAN: ${{ steps.scan.outputs.clean }}
           SCAN_SUMMARY: ${{ steps.scan.outputs.summary }}
         run: |
-          CLEAN="false"
-          SUMMARY="Scan failed"
           if [ "$DL_CLEAN" != "true" ]; then
-            SUMMARY="$DL_SUMMARY"
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+            echo "summary=${DL_SUMMARY:-Download or archive validation failed}" >> "$GITHUB_OUTPUT"
           elif [ "$SCAN_CLEAN" = "true" ]; then
-            CLEAN="true"
-            SUMMARY="$SCAN_SUMMARY"
+            echo "clean=true" >> "$GITHUB_OUTPUT"
+            echo "summary=${SCAN_SUMMARY:-ClamAV + static heuristics clean}" >> "$GITHUB_OUTPUT"
           else
-            SUMMARY="$SCAN_SUMMARY"
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+            echo "summary=${SCAN_SUMMARY:-Security scan failed}" >> "$GITHUB_OUTPUT"
           fi
-          PAYLOAD=$(python3 -c 'import json,os; print(json.dumps({"artifactId": os.environ["ARTIFACT_ID"], "clean": os.environ["CLEAN"] == "true", "summary": os.environ["SUMMARY"]}))' CLEAN="$CLEAN" SUMMARY="$SUMMARY")
+
+  # Job 2: Separate clean VM — never touches untrusted artifact bytes, only posts verdict
+  report:
+    name: Report Scan Verdict to ZNexus
+    runs-on: ubuntu-latest
+    needs: scan
+    if: always()
+    steps:
+      - name: Send Signed Verdict
+        env:
+          SCANNER_SECRET: ${{ secrets.NEXUS_SCANNER_SECRET }}
+          ARTIFACT_ID: ${{ github.event.client_payload.artifact_id }}
+          CLEAN: ${{ needs.scan.outputs.clean }}
+          SUMMARY: ${{ needs.scan.outputs.summary }}
+        run: |
+          PAYLOAD=$(python3 -c 'import json,os; print(json.dumps({"artifactId": os.environ["ARTIFACT_ID"], "clean": os.environ.get("CLEAN") == "true", "summary": os.environ.get("SUMMARY", "Scan failed")[:500]}))')
           curl -fsS -X POST \
             -H "Authorization: Bearer $SCANNER_SECRET" \
             -H "Content-Type: application/json" \
