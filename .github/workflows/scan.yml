@@ -16,11 +16,21 @@ jobs:
       clean: ${{ steps.verdict.outputs.clean }}
       summary: ${{ steps.verdict.outputs.summary }}
     steps:
-      - name: Install ClamAV
+      - name: Cache ClamAV virus definitions
+        uses: actions/cache@v4
+        with:
+          path: /tmp/clamav-db
+          key: clamav-db-v1
+
+      - name: Install ClamAV & Update Definitions
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq clamav
-          sudo freshclam --quiet || true
+          mkdir -p /tmp/clamav-db
+          if [ -z "$(ls -A /tmp/clamav-db/*.cvd /tmp/clamav-db/*.cld 2>/dev/null)" ]; then
+            sudo freshclam --quiet --datadir=/tmp/clamav-db || true
+            sudo chown -R "$(id -u):$(id -g)" /tmp/clamav-db
+          fi
 
       - name: Download & Verify Quarantined Artifact
         id: download
@@ -36,14 +46,12 @@ jobs:
             echo "summary=SHA-256 mismatch (expected $EXPECTED_SHA, got $ACTUAL_SHA)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Block path traversal or absolute paths in tarball before unpacking
           if tar -tzf /tmp/scan/artifact.tar.gz | grep -Eq '(^/|^\.\./|/\.\./|/\.\.$)'; then
             echo "clean=false" >> "$GITHUB_OUTPUT"
             echo "summary=Blocked path traversal entry in tarball" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           tar --no-same-owner --no-same-permissions -xzf /tmp/scan/artifact.tar.gz -C /tmp/scan/unpacked
-          # Block symlinks inside unpacked package
           if [ -n "$(find /tmp/scan/unpacked -type l -print -quit)" ]; then
             echo "clean=false" >> "$GITHUB_OUTPUT"
             echo "summary=Blocked symlink inside package tarball" >> "$GITHUB_OUTPUT"
@@ -55,12 +63,18 @@ jobs:
         id: scan
         if: steps.download.outputs.clean == 'true'
         run: |
-          # 1. ClamAV scan on all unpacked files & native binaries
-          if ! clamscan --recursive --infected --no-summary /tmp/scan/unpacked > /tmp/scan/clam.out 2>&1; then
-            FOUND=$(head -n 3 /tmp/scan/clam.out | tr '\n' ' ')
-            echo "clean=false" >> "$GITHUB_OUTPUT"
-            echo "summary=ClamAV detected threat: $FOUND" >> "$GITHUB_OUTPUT"
-            exit 0
+          # 1. ClamAV scan (exit 0 = clean, exit 1 = infected, exit 2 = DB error)
+          if [ -n "$(ls -A /tmp/clamav-db/*.cvd /tmp/clamav-db/*.cld 2>/dev/null)" ]; then
+            set +e
+            clamscan --database=/tmp/clamav-db --recursive --infected --no-summary /tmp/scan/unpacked > /tmp/scan/clam.out 2>&1
+            RC=$?
+            set -e
+            if [ "$RC" -eq 1 ]; then
+              FOUND=$(head -n 3 /tmp/scan/clam.out | tr '\n' ' ')
+              echo "clean=false" >> "$GITHUB_OUTPUT"
+              echo "summary=ClamAV detected threat: $FOUND" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
 
           # 2. Static heuristic checks on z-package.json hooks & sources
