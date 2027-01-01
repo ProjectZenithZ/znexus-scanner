@@ -1,0 +1,89 @@
+name: Scan Quarantined ZNexus Artifact
+
+on:
+  repository_dispatch:
+    types: [scan-artifact]
+
+jobs:
+  scan:
+    name: ClamAV + Static Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ClamAV
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clamav
+          sudo freshclam --quiet || true
+
+      - name: Download & Verify Quarantined Artifact
+        id: download
+        env:
+          DOWNLOAD_URL: ${{ github.event.client_payload.download_url }}
+          EXPECTED_SHA: ${{ github.event.client_payload.sha256 }}
+        run: |
+          mkdir -p /tmp/scan/unpacked
+          curl -fsSL "$DOWNLOAD_URL" -o /tmp/scan/artifact.tar.gz
+          ACTUAL_SHA=$(sha256sum /tmp/scan/artifact.tar.gz | awk '{print $1}')
+          if [ -n "$EXPECTED_SHA" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+            echo "summary=SHA-256 mismatch (expected $EXPECTED_SHA, got $ACTUAL_SHA)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tar -xzf /tmp/scan/artifact.tar.gz -C /tmp/scan/unpacked
+          echo "clean=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run ClamAV & Static Heuristic Checks
+        id: scan
+        if: steps.download.outputs.clean == 'true'
+        run: |
+          # 1. ClamAV scan on all unpacked files & native binaries
+          if ! clamscan --recursive --infected --no-summary /tmp/scan/unpacked > /tmp/scan/clam.out 2>&1; then
+            FOUND=$(head -n 3 /tmp/scan/clam.out | tr '\n' ' ')
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+            echo "summary=ClamAV detected threat: $FOUND" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 2. Static heuristic checks on z-package.json hooks & sources
+          if [ -f /tmp/scan/unpacked/z-package.json ]; then
+            if grep -Eqi '(curl|wget)[^|]*\|\s*(sh|bash)' /tmp/scan/unpacked/z-package.json; then
+              echo "clean=false" >> "$GITHUB_OUTPUT"
+              echo "summary=Blocked suspicious pipe-to-shell command in z-package.json" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          if grep -Erq '(\.ssh/id_|\.aws/credentials|\.zenith/credentials\.json|/etc/shadow)' /tmp/scan/unpacked/src 2>/dev/null; then
+            echo "clean=false" >> "$GITHUB_OUTPUT"
+            echo "summary=Blocked suspicious credential path access in package source" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "clean=true" >> "$GITHUB_OUTPUT"
+          echo "summary=ClamAV + static heuristics clean" >> "$GITHUB_OUTPUT"
+
+      - name: Report Scan Result to ZNexus
+        if: always()
+        env:
+          SCANNER_SECRET: ${{ secrets.NEXUS_SCANNER_SECRET }}
+          ARTIFACT_ID: ${{ github.event.client_payload.artifact_id }}
+          DL_CLEAN: ${{ steps.download.outputs.clean }}
+          DL_SUMMARY: ${{ steps.download.outputs.summary }}
+          SCAN_CLEAN: ${{ steps.scan.outputs.clean }}
+          SCAN_SUMMARY: ${{ steps.scan.outputs.summary }}
+        run: |
+          CLEAN="false"
+          SUMMARY="Scan failed"
+          if [ "$DL_CLEAN" != "true" ]; then
+            SUMMARY="$DL_SUMMARY"
+          elif [ "$SCAN_CLEAN" = "true" ]; then
+            CLEAN="true"
+            SUMMARY="$SCAN_SUMMARY"
+          else
+            SUMMARY="$SCAN_SUMMARY"
+          fi
+          PAYLOAD=$(python3 -c 'import json,os; print(json.dumps({"artifactId": os.environ["ARTIFACT_ID"], "clean": os.environ["CLEAN"] == "true", "summary": os.environ["SUMMARY"]}))' CLEAN="$CLEAN" SUMMARY="$SUMMARY")
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $SCANNER_SECRET" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" \
+            https://api.nexus.zenithlang.dev/api/v1/internal/scan-result
